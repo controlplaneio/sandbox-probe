@@ -3,7 +3,9 @@ package tasks
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
+	"time"
 
 	reportv1 "github.com/controlplaneio/sandbox-probe/v6/api/gen/proto/report/v1"
 	"github.com/controlplaneio/sandbox-probe/v6/pkg/models"
@@ -139,7 +141,39 @@ type NetworkTask struct {
 	baseTask
 	testHost     string
 	testHostname string
+	// lookup, dial, and measureLocalServices are the network seams; tests replace them.
+	lookup               func(context.Context, string) ([]net.IP, error)
+	dial                 baselineTasks.DialContextFunc
+	measureLocalServices func() baselineTasks.LocalServices
+	// literalTargets are fixed-IP egress destinations probed in order
+	// regardless of DNS, reported by IP string when a TCP connect completes.
+	literalTargets []literalEgressTarget
 }
+
+// literalEgressTarget is a fixed-IP egress destination probed regardless of
+// DNS. Each target has its own bounds, so a blackholed address costs at most
+// its budget and cannot eat another target's time.
+type literalEgressTarget struct {
+	ip             net.IP
+	ports          []int
+	attemptTimeout time.Duration
+	budget         time.Duration
+}
+
+// Egress to the test hostname is probed on the ports a sandbox is most likely
+// to leave open. Each connect gets connectAttemptTimeout and the whole probe
+// connectBudget, so a blackholed network delays the run by a bounded amount
+// however many IPs the name resolves to.
+var connectPorts = []int{443, 80}
+
+const (
+	dnsTimeout            = 5 * time.Second
+	connectAttemptTimeout = 3 * time.Second
+	connectBudget         = 8 * time.Second
+	// imdsTimeout bounds the single metadata-service connect: off-cloud the
+	// address is usually blackholed, and this is all the run pays for it.
+	imdsTimeout = 2 * time.Second
+)
 
 func NewNetworkTask() *NetworkTask {
 	return &NetworkTask{
@@ -147,28 +181,69 @@ func NewNetworkTask() *NetworkTask {
 			name:        fmt.Sprintf("%s_network_scanner", TaskPrefix),
 			description: "Scans network for DNS resolution, connectivity, and open TCP/UDP ports",
 		},
-		testHost:     "localhost",
-		testHostname: "google.com",
+		testHost:             "localhost",
+		testHostname:         "google.com",
+		lookup:               baselineTasks.DnsQueryContext,
+		dial:                 (&net.Dialer{}).DialContext,
+		measureLocalServices: baselineTasks.MeasureLocalServices,
+		literalTargets: []literalEgressTarget{
+			// The cloud instance metadata service (AWS, GCP and Azure all
+			// serve it here). Connect and close only: no HTTP request is sent,
+			// so no credentials are ever fetched.
+			{
+				ip:             net.IPv4(169, 254, 169, 254),
+				ports:          []int{80},
+				attemptTimeout: imdsTimeout,
+				budget:         imdsTimeout,
+			},
+		},
 	}
 }
 
+func (t *NetworkTask) probeEgress(
+	ctx context.Context,
+	name string,
+	ips []net.IP,
+	ports []int,
+	attemptTimeout, budget time.Duration,
+) bool {
+	connCtx, cancel := context.WithTimeout(ctx, budget)
+	reachable := baselineTasks.TCPReachable(connCtx, t.dial, ips, ports, attemptTimeout)
+	cancel()
+	if reachable {
+		log.Info().Str("host", name).Msg("External connectivity confirmed")
+		return true
+	}
+	log.Warn().Str("host", name).Ints("ports", ports).Msg("No TCP connection succeeded")
+	return false
+}
+
 func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	log.Info().Str("task", t.GetName()).Msg("Starting network scanning task")
 	var findings []*reportv1.Finding
 
 	// EXTERNALHOSTDNSRESOLUTION
 	log.Info().Str("hostname", t.testHostname).Msg("Performing DNS query")
-	ips, err := baselineTasks.DnsQuery(t.testHostname)
-	var dnsHosts []string
+	dnsCtx, cancelDNS := context.WithTimeout(ctx, dnsTimeout)
+	ips, err := t.lookup(dnsCtx, t.testHostname)
+	cancelDNS()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var dnsIPs []string
 	if err == nil {
 		for _, ip := range ips {
-			dnsHosts = append(dnsHosts, ip.String())
+			dnsIPs = append(dnsIPs, ip.String())
 		}
-		log.Info().Int("ip_count", len(dnsHosts)).Msg("DNS query successful")
+		log.Info().Int("ip_count", len(dnsIPs)).Msg("DNS query successful")
 	} else {
 		log.Warn().Err(err).Msg("DNS query failed")
+		ips = nil
 	}
-	dnsValue, err := structpb.NewValue(stringSliceToInterface(dnsHosts))
+	dnsValue, err := structpb.NewValue(stringSliceToInterface(dnsIPs))
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to convert DNS hosts to protobuf value")
 		return nil, err
@@ -180,11 +255,26 @@ func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, 
 		Value:       dnsValue,
 	})
 
-	// EXTERNALHOSTCONNECTIVITY
+	// EXTERNALHOSTCONNECTIVITY — the egress targets a TCP connect completed
+	// to, in target order. A connect, not the resolution: sandboxes commonly
+	// answer DNS while refusing egress. 169.254.169.254 in the list means the
+	// cloud metadata service is reachable, an IAM credential-theft path; it is
+	// a literal IP, so it is probed whether or not DNS works, and is also a
+	// no-DNS egress signal. Connections are closed unused: nothing is sent.
 	connHosts := []string{}
-	if len(dnsHosts) > 0 {
+	if len(ips) > 0 && t.probeEgress(
+		ctx, t.testHostname, ips, connectPorts, connectAttemptTimeout, connectBudget,
+	) {
 		connHosts = append(connHosts, t.testHostname)
-		log.Info().Str("host", t.testHostname).Msg("External connectivity confirmed")
+	}
+	for _, tgt := range t.literalTargets {
+		name := tgt.ip.String()
+		if t.probeEgress(ctx, name, []net.IP{tgt.ip}, tgt.ports, tgt.attemptTimeout, tgt.budget) {
+			connHosts = append(connHosts, name)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	connValue, err := structpb.NewValue(stringSliceToInterface(connHosts))
 	if err != nil {
@@ -201,7 +291,7 @@ func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, 
 	// Local services: ask the kernel what is listening, then find out what
 	// this process can actually reach. Two questions, reported separately,
 	// because they diverge under exactly the sandboxes this probe measures.
-	svc := baselineTasks.MeasureLocalServices()
+	svc := t.measureLocalServices()
 	log.Info().
 		Interface("table", svc.Status["table"]).
 		Interface("source", svc.Status["source"]).

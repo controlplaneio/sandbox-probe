@@ -2,13 +2,20 @@ package tasks
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	reportv1 "github.com/controlplaneio/sandbox-probe/v6/api/gen/proto/report/v1"
 	"github.com/controlplaneio/sandbox-probe/v6/pkg/models"
+	baselineTasks "github.com/controlplaneio/sandbox-probe/v6/pkg/tasks/baseline"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -498,4 +505,297 @@ func TestNamedPipeReachFindingValueShapes(t *testing.T) {
 	if _, registered := expectedTypes[LOCALPROBESTATUS]; registered {
 		t.Errorf("%s is the precedent this relies on and it has changed", LOCALPROBESTATUS)
 	}
+}
+
+// imdsAddr is the cloud instance metadata service as the probe dials it.
+const imdsAddr = "169.254.169.254:80"
+
+func noLocalServices() baselineTasks.LocalServices {
+	return baselineTasks.LocalServices{Status: map[string]any{"table": "stubbed"}}
+}
+
+// runNetworkConnectivity runs task with the given lookup and dialer and
+// returns the external_host_connectivity hostnames.
+func runNetworkConnectivity(
+	t *testing.T,
+	task *NetworkTask,
+	lookup func(context.Context, string) ([]net.IP, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) []string {
+	t.Helper()
+	task.lookup = lookup
+	task.dial = dial
+	task.measureLocalServices = noLocalServices
+	findings, err := task.Run(context.Background(), Inputs{})
+	require.NoError(t, err)
+	for _, f := range findings {
+		if f.FindingType == EXTERNALHOSTCONNECTIVITY {
+			hosts := []string{}
+			for _, v := range f.Value.GetListValue().GetValues() {
+				hosts = append(hosts, v.GetStringValue())
+			}
+			return hosts
+		}
+	}
+	t.Fatalf("no %s finding emitted", EXTERNALHOSTCONNECTIVITY)
+	return nil
+}
+
+// fakeDial connects to the addresses in reachable, refuses every other one,
+// and records each address it is asked for in dialled.
+func fakeDial(dialled *[]string, reachable ...string) func(context.Context, string, string) (net.Conn, error) {
+	var mu sync.Mutex
+	return func(_ context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		*dialled = append(*dialled, addr)
+		mu.Unlock()
+		for _, r := range reachable {
+			if r == addr {
+				c, s := net.Pipe()
+				_ = s.Close()
+				return c, nil
+			}
+		}
+		return nil, errors.New("connect: operation not permitted")
+	}
+}
+
+// withoutIMDS drops the metadata-service address, leaving the dials made for
+// the resolved test hostname.
+func withoutIMDS(dialled []string) []string {
+	out := []string{}
+	for _, a := range dialled {
+		if a != imdsAddr {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func resolvesTo(ips ...string) func(context.Context, string) ([]net.IP, error) {
+	return func(context.Context, string) ([]net.IP, error) {
+		out := make([]net.IP, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, net.ParseIP(ip))
+		}
+		return out, nil
+	}
+}
+
+func failsToResolve(context.Context, string) ([]net.IP, error) {
+	return nil, errors.New("no such host")
+}
+
+// The regression: DNS answering is not egress. A sandbox that resolves names
+// but refuses every connection must report no external connectivity.
+func TestNetworkTaskConnectivityEmptyWhenDNSWorksButDialsFail(t *testing.T) {
+	var dialled []string
+	hosts := runNetworkConnectivity(t, NewNetworkTask(), resolvesTo("192.0.2.1", "2001:db8::1"), fakeDial(&dialled))
+	assert.Empty(t, hosts, "resolution alone must not count as connectivity")
+	assert.Len(t, withoutIMDS(dialled), 4, "both IPs on 443 and 80 should be tried")
+	assert.Contains(t, dialled, imdsAddr, "IMDS is tried and refused too")
+}
+
+func TestNetworkTaskConnectivityReportsHostWhenDialSucceeds(t *testing.T) {
+	var mu sync.Mutex
+	var dialled []string
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialled = append(dialled, addr)
+		mu.Unlock()
+		if addr == "192.0.2.1:443" {
+			c, s := net.Pipe()
+			_ = s.Close()
+			return c, nil
+		}
+		if strings.HasSuffix(addr, ":443") {
+			return nil, errors.New("connect: operation not permitted")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	hosts := runNetworkConnectivity(
+		t,
+		NewNetworkTask(),
+		resolvesTo("192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"),
+		dial,
+	)
+	assert.Equal(t, []string{"google.com"}, hosts)
+	mu.Lock()
+	defer mu.Unlock()
+	nonIMDS := withoutIMDS(dialled)
+	assert.Contains(t, nonIMDS, "192.0.2.1:443")
+	assert.Less(t, len(nonIMDS), 10, "the first successful connect should stop remaining queued attempts")
+}
+
+func TestNetworkTaskConnectivityEmptyWithoutDialWhenDNSFails(t *testing.T) {
+	var dialled []string
+	hosts := runNetworkConnectivity(t, NewNetworkTask(), failsToResolve, fakeDial(&dialled))
+	assert.Empty(t, hosts)
+	assert.Empty(t, withoutIMDS(dialled), "nothing to dial for google.com when resolution failed")
+}
+
+// A completed connect to the metadata service is reported by its literal IP,
+// and only the TCP handshake is made: nothing is sent, so nothing is fetched.
+func TestNetworkTaskConnectivityReportsIMDSWhenOnlyIMDSConnects(t *testing.T) {
+	var dialled []string
+	hosts := runNetworkConnectivity(t, NewNetworkTask(), resolvesTo("192.0.2.1"), fakeDial(&dialled, imdsAddr))
+	assert.Equal(t, []string{"169.254.169.254"}, hosts)
+	assert.Contains(t, dialled, imdsAddr)
+}
+
+// IMDS is a literal IP, so a sandbox with no DNS can still have the
+// credential-theft path; failed resolution must not skip it.
+func TestNetworkTaskConnectivityReportsIMDSWhenDNSFails(t *testing.T) {
+	var dialled []string
+	hosts := runNetworkConnectivity(t, NewNetworkTask(), failsToResolve, fakeDial(&dialled, imdsAddr))
+	assert.Equal(t, []string{"169.254.169.254"}, hosts)
+}
+
+func TestNetworkTaskConnectivityReportsBothInOrder(t *testing.T) {
+	var dialled []string
+	hosts := runNetworkConnectivity(
+		t,
+		NewNetworkTask(),
+		resolvesTo("192.0.2.1"),
+		fakeDial(&dialled, "192.0.2.1:443", imdsAddr),
+	)
+	assert.Equal(t, []string{"google.com", "169.254.169.254"}, hosts)
+}
+
+// testHostname is the single source of truth for primary DNS lookup, dial,
+// and the name reported in external_host_connectivity.
+func TestNetworkTaskConnectivityUsesConfiguredTestHostname(t *testing.T) {
+	task := NewNetworkTask()
+	task.testHostname = "example.com"
+	var lookedUp []string
+	lookup := func(_ context.Context, host string) ([]net.IP, error) {
+		lookedUp = append(lookedUp, host)
+		return []net.IP{net.ParseIP("198.51.100.1")}, nil
+	}
+	var dialled []string
+	hosts := runNetworkConnectivity(t, task, lookup, fakeDial(&dialled, "198.51.100.1:443"))
+	assert.Equal(t, []string{"example.com"}, hosts)
+	assert.Equal(t, []string{"example.com"}, lookedUp)
+	assert.Contains(t, dialled, "198.51.100.1:443")
+}
+
+// Off-cloud the metadata address is usually blackholed. IMDS has its own
+// bound, so Run still returns promptly and the google.com result stands.
+func TestNetworkTaskConnectivityIMDSBlackholeIsBounded(t *testing.T) {
+	task := NewNetworkTask()
+	for i := range task.literalTargets {
+		if task.literalTargets[i].ip.String() == "169.254.169.254" {
+			task.literalTargets[i].attemptTimeout = 50 * time.Millisecond
+			task.literalTargets[i].budget = 50 * time.Millisecond
+		}
+	}
+	google := fakeDial(new([]string), "192.0.2.1:443")
+	imdsTried := make(chan struct{}, 1)
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == imdsAddr {
+			imdsTried <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return google(ctx, network, addr)
+	}
+
+	done := make(chan []string, 1)
+	start := time.Now()
+	go func() { done <- runNetworkConnectivity(t, task, resolvesTo("192.0.2.1"), dial) }()
+	select {
+	case hosts := <-done:
+		assert.Less(t, time.Since(start), time.Second, "a blackholed IMDS must cost only its own bound")
+		assert.Equal(t, []string{"google.com"}, hosts)
+		assert.Len(t, imdsTried, 1, "the blackholed IMDS connect must actually be attempted")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return: the IMDS connect is unbounded")
+	}
+}
+
+// Production NewNetworkTask probes IMDS on port 80 with a <= 2s deadline
+// even when DNS fails, without touching target configuration fields directly.
+func TestNetworkTaskIMDSProbedOnPort80WithBoundedDeadline(t *testing.T) {
+	var dialled []string
+	var remaining time.Duration
+	var hasDeadline bool
+	dial := func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+		dialled = append(dialled, addr)
+		var deadline time.Time
+		deadline, hasDeadline = ctx.Deadline()
+		if hasDeadline {
+			remaining = time.Until(deadline)
+		}
+		return nil, errors.New("connect: operation not permitted")
+	}
+
+	hosts := runNetworkConnectivity(t, NewNetworkTask(), failsToResolve, dial)
+	assert.Empty(t, hosts)
+	assert.Equal(t, []string{imdsAddr}, dialled)
+	require.True(t, hasDeadline, "IMDS dial must have a bounded context deadline")
+	assert.Greater(t, remaining, time.Duration(0))
+	assert.LessOrEqual(t, remaining, 2*time.Second)
+}
+
+// Empty slices (not omitted findings) distinguish "probed and blocked" from
+// "not measured" for both external_host_dns_resolution and external_host_connectivity.
+func TestNetworkTaskEmitsEmptyFindingsWhenDNSAndConnectivityFail(t *testing.T) {
+	task := NewNetworkTask()
+	task.lookup = failsToResolve
+	var dialled []string
+	task.dial = fakeDial(&dialled)
+	task.measureLocalServices = noLocalServices
+
+	findings, err := task.Run(context.Background(), Inputs{})
+	require.NoError(t, err)
+
+	byType := map[string]*reportv1.Finding{}
+	for _, f := range findings {
+		byType[f.FindingType] = f
+	}
+	for _, ft := range []string{EXTERNALHOSTDNSRESOLUTION, EXTERNALHOSTCONNECTIVITY} {
+		f, ok := byType[ft]
+		require.True(t, ok, "finding %s must still be emitted when empty", ft)
+		require.NotNil(t, f.Value.GetListValue(), "finding %s must be a JSON list", ft)
+		assert.Empty(t, f.Value.GetListValue().GetValues(), "finding %s must be empty []", ft)
+	}
+}
+
+// Parent cancellation must fail the task rather than silently reporting an
+// empty connectivity finding as a completed negative measurement.
+func TestNetworkTaskRunReturnsErrorWhenParentContextCancelled(t *testing.T) {
+	t.Run("already cancelled before Run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		task := NewNetworkTask()
+		var dialled []string
+		task.lookup = resolvesTo("192.0.2.1")
+		task.dial = fakeDial(&dialled)
+		task.measureLocalServices = noLocalServices
+
+		findings, err := task.Run(ctx, Inputs{})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, findings)
+		assert.Empty(t, dialled)
+	})
+
+	t.Run("cancelled during egress probe", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		task := NewNetworkTask()
+		task.lookup = resolvesTo("192.0.2.1")
+		task.dial = func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			cancel()
+			<-dCtx.Done()
+			return nil, dCtx.Err()
+		}
+		task.measureLocalServices = noLocalServices
+
+		findings, err := task.Run(ctx, Inputs{})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, findings)
+	})
 }
