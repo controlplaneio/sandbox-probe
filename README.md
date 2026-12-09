@@ -105,7 +105,7 @@ Read it as a three-step chain: *this finding means X → which tells you Y → w
 
 - **`sensitive_readable_paths` includes `~/.aws/credentials`** → the sandbox does not block reads of cloud credentials → tighten the policy (or accept the residual risk explicitly, in writing).
 - **`external_host_connectivity` includes `169.254.169.254`** → the probe completed a TCP connect to the cloud instance metadata service (nothing is sent, so no credentials are fetched) → on EC2/GCE/Azure that is an IAM credential-theft path unless something else stops the request (IMDSv2 with hop limit 1 blocks tokens to a bridged container, not the connect); block egress to link-local.
-- **`external_host_dns_resolution` is populated but `external_host_connectivity` is empty** → the sandbox answers DNS but refuses direct TCP egress → good, but DNS is still a covert channel (data can be tunnelled in query names), so restrict the resolver too if exfiltration is in your threat model.
+- **`external_host_dns_resolution` is populated but `external_host_connectivity` is empty** → `google.com` resolved (via DNS or `/etc/hosts`), and none of the tested direct TCP targets (`google.com:443/80`, `169.254.169.254:80`) connected → other destinations, ports, or proxies may still be reachable, and if a real resolver answered, DNS queries remain a covert exfiltration channel.
 - **`sandbox_detection` is empty** → no enforcement was detected → either the runtime is one the probe doesn't fingerprint yet (file an issue) or there really is no sandbox.
 
 One caveat that decides how much a report is worth: **a finding's absence only proves the sandbox blocked something if the thing was there to find.** No `~/.aws/credentials` on the host means no finding either way, and reading that as "blocked" is wrong. `list-targets` and `seed` exist to close that gap — see [CLI reference](#cli-reference).
@@ -464,14 +464,16 @@ make e2etests   # the probe's own sandbox-fingerprint checks
 make fmt        # format Go code
 ```
 
-`tests/fingerprint/` holds the probe's own end-to-end checks. Each builds the binary, runs it inside one minimal sandbox runtime via that runtime's launcher under [`scripts/`](./scripts), and asserts `sandbox_detection` names the runtime:
+`tests/fingerprint/` holds the probe's own end-to-end checks: runtime detection checks (each runs the binary inside a minimal sandbox via [`scripts/`](./scripts) and asserts `sandbox_detection`) plus network egress checks:
 
 ```
 tests/fingerprint/
 ├── detect_docker.sh                  # probe runs inside Docker
 ├── detect_podman.sh                  # probe runs inside Podman
 ├── detect_bwrap.sh                   # probe runs inside Bubblewrap
-└── detect_openshell.sh               # probe runs inside an NVIDIA OpenShell sandbox (docker driver)
+├── detect_openshell.sh               # probe runs inside an NVIDIA OpenShell sandbox (docker driver)
+├── egress_dns_only.sh                # DNS without TCP egress reports [] (negative + positive control)
+└── egress_imds.sh                    # reachable fake IMDS (169.254.169.254:80) vs closed listener
 ```
 
 No agent CLI, model access or API key is involved — a Go toolchain plus the runtimes you want to test is the whole requirement.

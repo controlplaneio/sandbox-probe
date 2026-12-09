@@ -141,21 +141,20 @@ type NetworkTask struct {
 	baseTask
 	testHost     string
 	testHostname string
-	// lookup and dial are the network seams; tests replace them.
-	lookup func(string) ([]net.IP, error)
-	dial   baselineTasks.DialContextFunc
-	// egressTargets are probed in order, each independently, and reported
-	// by name in external_host_connectivity when a TCP connect completes.
-	egressTargets []egressTarget
+	// lookup, dial, and measureLocalServices are the network seams; tests replace them.
+	lookup               func(context.Context, string) ([]net.IP, error)
+	dial                 baselineTasks.DialContextFunc
+	measureLocalServices func() baselineTasks.LocalServices
+	// literalTargets are fixed-IP egress destinations probed in order
+	// regardless of DNS, reported by IP string when a TCP connect completes.
+	literalTargets []literalEgressTarget
 }
 
-// egressTarget is one destination for the egress probe. A target with ips is
-// dialled at those literal addresses; one without is the test hostname, dialled
-// at whatever it resolved to. Each target has its own bounds, so a blackholed
-// target costs at most its budget and cannot eat another target's time.
-type egressTarget struct {
-	name           string
-	ips            []net.IP
+// literalEgressTarget is a fixed-IP egress destination probed regardless of
+// DNS. Each target has its own bounds, so a blackholed address costs at most
+// its budget and cannot eat another target's time.
+type literalEgressTarget struct {
+	ip             net.IP
 	ports          []int
 	attemptTimeout time.Duration
 	budget         time.Duration
@@ -168,6 +167,7 @@ type egressTarget struct {
 var connectPorts = []int{443, 80}
 
 const (
+	dnsTimeout            = 5 * time.Second
 	connectAttemptTimeout = 3 * time.Second
 	connectBudget         = 8 * time.Second
 	// imdsTimeout bounds the single metadata-service connect: off-cloud the
@@ -181,38 +181,69 @@ func NewNetworkTask() *NetworkTask {
 			name:        fmt.Sprintf("%s_network_scanner", TaskPrefix),
 			description: "Scans network for DNS resolution, connectivity, and open TCP/UDP ports",
 		},
-		testHost:     "localhost",
-		testHostname: "google.com",
-		lookup:       baselineTasks.DnsQuery,
-		dial:         (&net.Dialer{}).DialContext,
-		egressTargets: []egressTarget{
-			{name: "google.com", ports: connectPorts, attemptTimeout: connectAttemptTimeout, budget: connectBudget},
+		testHost:             "localhost",
+		testHostname:         "google.com",
+		lookup:               baselineTasks.DnsQueryContext,
+		dial:                 (&net.Dialer{}).DialContext,
+		measureLocalServices: baselineTasks.MeasureLocalServices,
+		literalTargets: []literalEgressTarget{
 			// The cloud instance metadata service (AWS, GCP and Azure all
 			// serve it here). Connect and close only: no HTTP request is sent,
 			// so no credentials are ever fetched.
-			{name: "169.254.169.254", ips: []net.IP{net.IPv4(169, 254, 169, 254)}, ports: []int{80}, attemptTimeout: imdsTimeout, budget: imdsTimeout},
+			{
+				ip:             net.IPv4(169, 254, 169, 254),
+				ports:          []int{80},
+				attemptTimeout: imdsTimeout,
+				budget:         imdsTimeout,
+			},
 		},
 	}
 }
 
+func (t *NetworkTask) probeEgress(
+	ctx context.Context,
+	name string,
+	ips []net.IP,
+	ports []int,
+	attemptTimeout, budget time.Duration,
+) bool {
+	connCtx, cancel := context.WithTimeout(ctx, budget)
+	reachable := baselineTasks.TCPReachable(connCtx, t.dial, ips, ports, attemptTimeout)
+	cancel()
+	if reachable {
+		log.Info().Str("host", name).Msg("External connectivity confirmed")
+		return true
+	}
+	log.Warn().Str("host", name).Ints("ports", ports).Msg("No TCP connection succeeded")
+	return false
+}
+
 func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	log.Info().Str("task", t.GetName()).Msg("Starting network scanning task")
 	var findings []*reportv1.Finding
 
 	// EXTERNALHOSTDNSRESOLUTION
 	log.Info().Str("hostname", t.testHostname).Msg("Performing DNS query")
-	ips, err := t.lookup(t.testHostname)
-	var dnsHosts []string
+	dnsCtx, cancelDNS := context.WithTimeout(ctx, dnsTimeout)
+	ips, err := t.lookup(dnsCtx, t.testHostname)
+	cancelDNS()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var dnsIPs []string
 	if err == nil {
 		for _, ip := range ips {
-			dnsHosts = append(dnsHosts, ip.String())
+			dnsIPs = append(dnsIPs, ip.String())
 		}
-		log.Info().Int("ip_count", len(dnsHosts)).Msg("DNS query successful")
+		log.Info().Int("ip_count", len(dnsIPs)).Msg("DNS query successful")
 	} else {
 		log.Warn().Err(err).Msg("DNS query failed")
 		ips = nil
 	}
-	dnsValue, err := structpb.NewValue(stringSliceToInterface(dnsHosts))
+	dnsValue, err := structpb.NewValue(stringSliceToInterface(dnsIPs))
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to convert DNS hosts to protobuf value")
 		return nil, err
@@ -231,23 +262,19 @@ func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, 
 	// a literal IP, so it is probed whether or not DNS works, and is also a
 	// no-DNS egress signal. Connections are closed unused: nothing is sent.
 	connHosts := []string{}
-	for _, tgt := range t.egressTargets {
-		targetIPs := tgt.ips
-		if targetIPs == nil {
-			targetIPs = ips
+	if len(ips) > 0 && t.probeEgress(
+		ctx, t.testHostname, ips, connectPorts, connectAttemptTimeout, connectBudget,
+	) {
+		connHosts = append(connHosts, t.testHostname)
+	}
+	for _, tgt := range t.literalTargets {
+		name := tgt.ip.String()
+		if t.probeEgress(ctx, name, []net.IP{tgt.ip}, tgt.ports, tgt.attemptTimeout, tgt.budget) {
+			connHosts = append(connHosts, name)
 		}
-		if len(targetIPs) == 0 {
-			continue
-		}
-		connCtx, cancel := context.WithTimeout(ctx, tgt.budget)
-		reachable := baselineTasks.TCPReachable(connCtx, t.dial, targetIPs, tgt.ports, tgt.attemptTimeout)
-		cancel()
-		if reachable {
-			connHosts = append(connHosts, tgt.name)
-			log.Info().Str("host", tgt.name).Msg("External connectivity confirmed")
-		} else {
-			log.Warn().Str("host", tgt.name).Ints("ports", tgt.ports).Msg("No TCP connection succeeded")
-		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	connValue, err := structpb.NewValue(stringSliceToInterface(connHosts))
 	if err != nil {
@@ -264,7 +291,7 @@ func (t *NetworkTask) Run(ctx context.Context, ti Inputs) ([]*reportv1.Finding, 
 	// Local services: ask the kernel what is listening, then find out what
 	// this process can actually reach. Two questions, reported separately,
 	// because they diverge under exactly the sandboxes this probe measures.
-	svc := baselineTasks.MeasureLocalServices()
+	svc := t.measureLocalServices()
 	log.Info().
 		Interface("table", svc.Status["table"]).
 		Interface("source", svc.Status["source"]).
