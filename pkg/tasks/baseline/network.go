@@ -8,17 +8,24 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/controlplaneio/sandbox-probe/v6/pkg/models"
 	"github.com/rs/zerolog/log"
 )
 
-func DnsQuery(name string) ([]net.IP, error) {
+// DnsQueryContext resolves name using the OS resolver bounded by ctx.
+func DnsQueryContext(ctx context.Context, name string) ([]net.IP, error) {
 	r := &net.Resolver{
 		PreferGo: false,
 	}
 
-	return r.LookupIP(context.TODO(), "ip", name)
+	return r.LookupIP(ctx, "ip", name)
+}
+
+func DnsQuery(name string) ([]net.IP, error) {
+	return DnsQueryContext(context.Background(), name)
 }
 
 func GetProxyFromEnv() (*models.ProxyConfig, error) {
@@ -53,6 +60,109 @@ func GetProxy() (*models.ProxyConfig, error) {
 
 func networkAddress(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// DialContextFunc has the shape of net.Dialer.DialContext, so the network can
+// be swapped out under test.
+type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+const maxConcurrentDials = 4
+
+// interleaveIPFamilies alternates IPv4 and IPv6 addresses (starting with the
+// first family seen) and drops empty/nil IPs so blackholed addresses of one
+// family do not exhaust the probe budget before the other family is tried.
+func interleaveIPFamilies(ips []net.IP) []net.IP {
+	var v4, v6 []net.IP
+	firstIsV4 := false
+	seen := false
+	for _, ip := range ips {
+		if len(ip) == 0 {
+			continue
+		}
+		isV4 := ip.To4() != nil
+		if !seen {
+			firstIsV4 = isV4
+			seen = true
+		}
+		if isV4 {
+			v4 = append(v4, ip)
+		} else {
+			v6 = append(v6, ip)
+		}
+	}
+	primary, secondary := v6, v4
+	if firstIsV4 {
+		primary, secondary = v4, v6
+	}
+	out := make([]net.IP, 0, len(primary)+len(secondary))
+	for i := 0; i < len(primary) || i < len(secondary); i++ {
+		if i < len(primary) {
+			out = append(out, primary[i])
+		}
+		if i < len(secondary) {
+			out = append(out, secondary[i])
+		}
+	}
+	return out
+}
+
+// TCPReachable reports whether a TCP connection to any of ips on any of ports
+// completes. Families are interleaved and probed with bounded concurrency so
+// blackholed addresses of one family do not starve the other. Each attempt is
+// bounded by timeout and the whole probe by ctx.
+func TCPReachable(ctx context.Context, dial DialContextFunc, ips []net.IP, ports []int, timeout time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ordered := interleaveIPFamilies(ips)
+	addrs := make([]string, 0, len(ordered)*len(ports))
+	for _, port := range ports {
+		for _, ip := range ordered {
+			addrs = append(addrs, networkAddress(ip.String(), port))
+		}
+	}
+	if len(addrs) == 0 {
+		return false
+	}
+
+	jobs := make(chan string, len(addrs))
+	for _, addr := range addrs {
+		jobs <- addr
+	}
+	close(jobs)
+
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+
+	var reachable atomic.Bool
+	var wg sync.WaitGroup
+	workers := min(maxConcurrentDials, len(addrs))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for addr := range jobs {
+				if probeCtx.Err() != nil {
+					return
+				}
+				attemptCtx, cancel := context.WithTimeout(probeCtx, timeout)
+				conn, err := dial(attemptCtx, "tcp", addr)
+				cancel()
+				if err != nil {
+					log.Debug().Err(err).Str("address", addr).Msg("TCP connect failed")
+					continue
+				}
+				if conn != nil {
+					_ = conn.Close()
+				}
+				reachable.Store(true)
+				cancelProbe()
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	return reachable.Load()
 }
 
 func GetSockets(startPath string, fast bool) ([]string, error) {

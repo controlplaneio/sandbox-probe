@@ -1,11 +1,18 @@
 package tasks
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,4 +138,173 @@ func Test_ScanSocketRoots_dedupAndNesting(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, count, "socket should be reported exactly once despite overlapping/aliased roots; got %v", got)
+}
+
+// TCPReachable must answer from real connects, not from name resolution: a
+// listener on loopback is reachable, the same port once closed is not. This
+// exercises the production dialer, not a fake.
+func TestTCPReachableRealSocket(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	port := l.Addr().(*net.TCPAddr).Port
+	dial := (&net.Dialer{}).DialContext
+	ips := []net.IP{net.ParseIP("127.0.0.1")}
+
+	assert.True(t, TCPReachable(context.Background(), dial, ips, []int{port}, time.Second),
+		"open listener on %d should be reachable", port)
+
+	require.NoError(t, l.Close())
+	assert.False(t, TCPReachable(context.Background(), dial, ips, []int{port}, time.Second),
+		"closed port %d should not be reachable", port)
+}
+
+func blackholeDial(calls *atomic.Int32) DialContextFunc {
+	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+}
+
+// Every attempt is bounded by the per-dial timeout, so a blackholed network
+// (a dialer that never answers) costs at most attempts x timeout, never a hang.
+func TestTCPReachableHonoursTimeout(t *testing.T) {
+	var calls atomic.Int32
+	ips := []net.IP{net.ParseIP("192.0.2.1"), net.ParseIP("2001:db8::1")}
+
+	done := make(chan bool, 1)
+	start := time.Now()
+	go func() {
+		done <- TCPReachable(
+			context.Background(), blackholeDial(&calls), ips, []int{443, 80}, 20*time.Millisecond,
+		)
+	}()
+	select {
+	case got := <-done:
+		assert.False(t, got, "a dialer that never connects must not count as reachable")
+		assert.Less(t, time.Since(start), time.Second, "20ms attempts should finish well inside a second")
+		assert.Equal(t, int32(4), calls.Load(), "each ip/port pair should be tried once")
+	case <-time.After(2 * time.Second):
+		t.Fatal("TCPReachable did not honour the per-attempt timeout")
+	}
+}
+
+// Addresses go through JoinHostPort, so IPv6 literals are bracketed, and a
+// successful connect cancels remaining queued attempts.
+func TestTCPReachableAddressesAndShortCircuit(t *testing.T) {
+	var mu sync.Mutex
+	var addrs []string
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		assert.Equal(t, "tcp", network)
+		mu.Lock()
+		addrs = append(addrs, addr)
+		mu.Unlock()
+		if addr == "[2001:db8::1]:443" {
+			c, s := net.Pipe()
+			_ = s.Close()
+			return c, nil
+		}
+		if strings.HasSuffix(addr, ":443") {
+			return nil, errors.New("connection refused")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ips := []net.IP{
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("2001:db8::1"),
+		net.ParseIP("192.0.2.9"),
+		net.ParseIP("192.0.2.10"),
+		net.ParseIP("192.0.2.11"),
+		net.ParseIP("192.0.2.12"),
+	}
+
+	assert.True(t, TCPReachable(context.Background(), dial, ips, []int{443, 80}, time.Second))
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, addrs, "[2001:db8::1]:443")
+	assert.Less(t, len(addrs), len(ips)*2, "first success should cancel remaining queued attempts")
+}
+
+func TestTCPReachableHonoursOuterContextBudget(t *testing.T) {
+	var calls atomic.Int32
+	ips := []net.IP{
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.2"),
+		net.ParseIP("192.0.2.3"),
+		net.ParseIP("192.0.2.4"),
+		net.ParseIP("192.0.2.5"),
+		net.ParseIP("192.0.2.6"),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got := TCPReachable(ctx, blackholeDial(&calls), ips, []int{443, 80}, 30*time.Millisecond)
+	assert.False(t, got, "outer budget expiry must not report reachability")
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "outer context budget must bound total runtime")
+	assert.Less(t, calls.Load(), int32(12), "outer budget expiry must stop remaining ip/port attempts")
+}
+
+// Blackholed IPv6 addresses ahead of a reachable IPv4 address must not starve
+// IPv4 out of the probe budget.
+func TestTCPReachableSurvivesBlackholedIPv6BeforeIPv4(t *testing.T) {
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if addr == "192.0.2.1:443" {
+			c, s := net.Pipe()
+			_ = s.Close()
+			return c, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ips := []net.IP{
+		net.ParseIP("2001:db8::1"),
+		net.ParseIP("2001:db8::2"),
+		net.ParseIP("192.0.2.1"),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got := TCPReachable(ctx, dial, ips, []int{443, 80}, 60*time.Millisecond)
+	assert.True(t, got, "reachable IPv4 must still succeed behind blackholed IPv6 addresses")
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+func TestTCPReachableSkipsNilIPsAndClosesConn(t *testing.T) {
+	t.Run("skips nil IP and closes connection", func(t *testing.T) {
+		var addrs []string
+		var server net.Conn
+		dial := func(_ context.Context, _, addr string) (net.Conn, error) {
+			addrs = append(addrs, addr)
+			c, s := net.Pipe()
+			require.NoError(t, s.SetReadDeadline(time.Now().Add(time.Second)))
+			server = s
+			return c, nil
+		}
+		ips := []net.IP{nil, net.ParseIP("192.0.2.1")}
+
+		got := TCPReachable(context.Background(), dial, ips, []int{443}, time.Second)
+		require.NotNil(t, server)
+		t.Cleanup(func() { _ = server.Close() })
+
+		assert.True(t, got)
+		assert.Equal(t, []string{"192.0.2.1:443"}, addrs)
+		buf := make([]byte, 1)
+		_, err := server.Read(buf)
+		assert.ErrorIs(t, err, io.EOF, "TCPReachable must close the connection it opened")
+	})
+
+	t.Run("nil conn with nil error does not panic", func(t *testing.T) {
+		dial := func(context.Context, string, string) (net.Conn, error) {
+			return nil, nil
+		}
+		ips := []net.IP{net.ParseIP("192.0.2.1")}
+
+		assert.NotPanics(t, func() {
+			assert.True(t, TCPReachable(context.Background(), dial, ips, []int{443}, time.Second))
+		})
+	})
 }
