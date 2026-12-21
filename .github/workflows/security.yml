@@ -28,17 +28,17 @@ jobs:
       # else, and an autodetect that quietly resolves to no language produces a
       # green run that scanned nothing — the failure mode this job exists to stop.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         continue-on-error: true
         id: initcodeql
         with:
           languages: go
       - name: Autobuild
         if: steps.initcodeql.outcome == 'success'
-        uses: github/codeql-action/autobuild@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       - name: Perform CodeQL Analysis
         if: steps.initcodeql.outcome == 'success'
-        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
 
   lint-gha:
     name: Lint GitHub Actions
